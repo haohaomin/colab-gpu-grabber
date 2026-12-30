@@ -1,7 +1,7 @@
-// GPU 抢卡助手 (for Google Colab) v3.2.1 [GEN 3.2 · 第三代全自动工作站]
-// v3.2.1 核心升级：
-// 1) 🎯 弹窗强隔离 + 切卡闭环校验（彻底根治笔记本正文含 L4/T4/A100 导致切卡误点卡在 T4 的问题，Issue #2）；
-// 2) 🌐 语言无关 DOM 菜单定位 + 折叠顶栏自恢复 + 连接下拉回退 + 短窗口/机翻拆分节点容错（根治 30s 未就绪，Issue #1）；
+// GPU 抢卡助手 (for Google Colab) v3.2.2 [GEN 3.2 · 第三代全自动工作站]
+// v3.2.2 核心升级：
+// 1) 🎯 弹窗强隔离 + Material 3 <md-dialog> display:contents 穿透识别 + mwc-radio[value] 闭环校验（根治切卡卡在 T4，Issue #2）；
+// 2) 🌐 语言无关 DOM 菜单定位 + Closure 悬停激活事件序列 + 折叠顶栏自恢复 + 连接下拉回退（根治 30s 未就绪，Issue #1）；
 // 3) 🟡 后台标签页 WebSocket 假断连智能识别（后端 GPU 仍在计费时不误判关机或误触发 24h 续抢）；
 // 4) 🔥 按轮动态热池智能加权（多卡连抢时按整轮计数，连空 12 轮的稀缺冷卡降频为每 3 轮探 1 次，锚定主力热池卡不掉速）；
 // 5) 📊 本地 7 天「卡型 × 小时段」放货热力统计 + 24h 迷你柱状图，指导预约开抢精准卡点；
@@ -9,7 +9,7 @@
 // 7) 🩺 一键「复制脱敏诊断包」（自动剔除邮箱/文件 ID/密钥），方便快速排障与社区反馈。
 (() => {
   "use strict";
-  const CURRENT_VER = "3.2.1";
+  const CURRENT_VER = "3.2.2";
   if (window.top !== window) return;
   if (window.__colabGpuGrabberVer === CURRENT_VER) return;
   if (window.__cggTimerId) {
@@ -611,26 +611,42 @@ while True:
 
   const parentOf = (el) => el.parentElement || (el.getRootNode && el.getRootNode().host) || null;
 
+  // Material Web 3 <md-dialog> / <mwc-formfield> 等宿主可能使用 display: contents（自身 rect 为 0x0，真实盒模型在 shadowRoot 内层 dialog 或首子元素）
+  function resolveBoxTarget(el) {
+    if (!el || el.nodeType !== 1) return el;
+    const cs = getComputedStyle(el);
+    if (cs.display === "contents") {
+      const innerDlg = el.shadowRoot?.querySelector?.("dialog, .container, [part='dialog']");
+      if (innerDlg) return innerDlg;
+      const firstChild = el.firstElementChild || el.shadowRoot?.firstElementChild;
+      if (firstChild) return firstChild;
+    }
+    return el;
+  }
+
   function onScreen(el, minW = 4, minH = 4) {
     if (!el || !el.getBoundingClientRect) return false;
-    const r = el.getBoundingClientRect();
+    const boxEl = resolveBoxTarget(el);
+    const r = boxEl.getBoundingClientRect();
     if (r.width < minW || r.height < minH) return false;
     if (r.bottom <= 0 || r.right <= 0 || r.top >= innerHeight || r.left >= innerWidth) return false;
     for (let p = el; p && p.nodeType === 1; p = parentOf(p)) {
       const cs = getComputedStyle(p);
-      if (cs.display === "none" || cs.visibility === "hidden" || Number(cs.opacity) < 0.05) return false;
+      if (cs.display === "none" || cs.visibility === "hidden" || (cs.display !== "contents" && Number(cs.opacity) < 0.05)) return false;
     }
     return true;
   }
 
-  // 短窗口/缩放视口容错可见性（用于下拉菜单项与弹窗内部控件：允许轻微超出底边，点击前自动 scrollIntoView）
+  // 短窗口/缩放视口容错可见性（用于下拉菜单项与弹窗内部控件：排除离屏隐藏菜单，允许底部轻微超出视口）
   function isRenderedInDom(el, minW = 4, minH = 4) {
     if (!el || !el.getBoundingClientRect) return false;
-    const r = el.getBoundingClientRect();
+    const boxEl = resolveBoxTarget(el);
+    const r = boxEl.getBoundingClientRect();
     if (r.width < minW || r.height < minH) return false;
+    if (r.bottom <= 0 || r.right <= 0 || r.left >= innerWidth) return false;
     for (let p = el; p && p.nodeType === 1; p = parentOf(p)) {
       const cs = getComputedStyle(p);
-      if (cs.display === "none" || cs.visibility === "hidden" || Number(cs.opacity) < 0.05) return false;
+      if (cs.display === "none" || cs.visibility === "hidden" || (cs.display !== "contents" && Number(cs.opacity) < 0.05)) return false;
     }
     return true;
   }
@@ -698,17 +714,22 @@ while True:
 
   function fire(el) {
     if (!el) return;
-    const r = el.getBoundingClientRect();
-    const o = {
+    const boxEl = resolveBoxTarget(el);
+    const r = boxEl.getBoundingClientRect();
+    const base = {
       bubbles: true,
       composed: true,
       cancelable: true,
       view: window,
       clientX: r.left + r.width / 2,
       clientY: r.top + r.height / 2,
+      button: 0,
     };
-    for (const t of ["pointerdown", "mousedown", "pointerup", "mouseup", "click"]) {
-      el.dispatchEvent(new (t.startsWith("pointer") ? PointerEvent : MouseEvent)(t, o));
+    // Closure goog-menuitem 需要先收到 pointerover/mouseover 高亮激活，随后 mousedown(buttons:1) -> mouseup(buttons:0) 才会触发命令
+    for (const t of ["pointerover", "mouseover", "pointerdown", "mousedown", "pointerup", "mouseup", "click"]) {
+      const buttons = t === "pointerdown" || t === "mousedown" ? 1 : 0;
+      const EvCtor = t.startsWith("pointer") && typeof PointerEvent === "function" ? PointerEvent : MouseEvent;
+      el.dispatchEvent(new EvCtor(t, { ...base, buttons }));
     }
   }
 
@@ -1193,29 +1214,56 @@ while True:
       menu = findRuntimeMenuButton();
     }
 
-    const tryTriggerAndClickItem = async (triggerEl) => {
+    const tryTriggerAndClickItem = async (triggerEl, preferCommand = "") => {
       if (!triggerEl) return { ok: false, reason: "missing_trigger" };
-      fire(clickable(triggerEl));
-      const item = await waitFind(re, 3200, document, true);
+      fire(triggerEl);
+      let item = null;
+      for (const end = Date.now() + 3200; Date.now() < end; await sleep(180)) {
+        if (preferCommand) {
+          const byCmd = deepAll(`[command="${preferCommand}"]`).find((e) => !e.closest?.("#cgg-root") && isRenderedInDom(e, 16, 12));
+          if (byCmd) {
+            item = byCmd.querySelector?.(".goog-menuitem-content") || byCmd;
+            break;
+          }
+        }
+        const byText = findIn(document, re, true);
+        if (byText) {
+          item = byText;
+          break;
+        }
+      }
       if (!item) {
         pressEscape();
         await sleep(180);
         return { ok: false, reason: "item_not_found" };
       }
-      const target = clickable(item);
-      if (target.disabled || target.getAttribute?.("aria-disabled") === "true") {
+      const menuItemHost = item.closest?.(".goog-menuitem, md-menu-item, mwc-list-item, [role=menuitem]") || clickable(item);
+      if (
+        menuItemHost.disabled ||
+        menuItemHost.getAttribute?.("aria-disabled") === "true" ||
+        menuItemHost.classList?.contains("goog-menuitem-disabled")
+      ) {
         pressEscape();
         await sleep(180);
         return { ok: false, reason: "disabled" };
       }
-      try { target.scrollIntoView?.({ block: "nearest", inline: "nearest" }); } catch {}
-      await sleep(80);
-      fire(target);
+      try { menuItemHost.scrollIntoView?.({ block: "nearest", inline: "nearest" }); } catch {}
+      await sleep(60);
+      fire(item);
       return { ok: true };
     };
 
+    const cmdHint =
+      re === CHANGE_RUNTIME_RE
+        ? "change-runtime-type"
+        : re === MANAGE_SESSIONS_RE
+          ? "manage-sessions"
+          : re === DISCONNECT_DELETE_RE
+            ? "disconnect-and-delete-runtime"
+            : "";
+
     if (menu) {
-      const firstTry = await tryTriggerAndClickItem(menu);
+      const firstTry = await tryTriggerAndClickItem(menu, cmdHint);
       if (firstTry.ok) return "ok";
       if (firstTry.reason === "disabled") return "菜单项当前不可用(disabled)";
     }
@@ -1223,7 +1271,8 @@ while True:
     // 回退路径：顶部菜单被折叠或菜单项未出现时，改走右上角连接按钮旁的下拉箭头
     const connDrop = findConnectDropdownButton();
     if (connDrop) {
-      const fb = await tryTriggerAndClickItem(connDrop);
+      connDrop.click?.();
+      const fb = await tryTriggerAndClickItem(connDrop, cmdHint);
       if (fb.ok) return "ok";
       if (fb.reason === "disabled") return "菜单项当前不可用(disabled)";
     }
@@ -1331,7 +1380,23 @@ while True:
   }
 
   async function waitRuntimeSettingsDialog(ms = 5500) {
-    for (const end = Date.now() + ms; Date.now() < end; await sleep(180)) {
+    for (const end = Date.now() + ms; Date.now() < end; await sleep(160)) {
+      // 1) 直接命中 Colab 原生 change-runtime-type 弹窗（即使 <md-dialog> 为 display:contents 也能精准识别）
+      const direct = document.querySelector(
+        "md-dialog.change-runtime-type[open], mwc-dialog.change-runtime-type[open], colab-dialog.change-runtime-type[open]"
+      );
+      if (direct && (direct.open === true || direct.hasAttribute("open"))) {
+        const sel = direct.querySelector("colab-runtime-attributes-selector");
+        if (!sel || deepAll(RADIO_SEL, direct).length >= 2) return direct;
+      }
+      const bySelector = document.querySelector("colab-runtime-attributes-selector");
+      if (bySelector) {
+        const hostDlg = dialogOf(bySelector);
+        if (hostDlg && (hostDlg.open === true || hostDlg.hasAttribute?.("open") || isRenderedInDom(bySelector, 120, 80))) {
+          if (deepAll(RADIO_SEL, hostDlg).length >= 2) return hostDlg;
+        }
+      }
+      // 2) 通用多语言弹窗扫描
       const dialogs = activeDialogs();
       for (let i = dialogs.length - 1; i >= 0; i--) {
         const d = dialogs[i];
@@ -1340,18 +1405,27 @@ while True:
         const radios = deepAll(RADIO_SEL, d);
         if (radios.length >= 2 && /\b(T4|L4|A100|H100|G4|TPU)\b/i.test(txt)) return d;
       }
-      // 某些 Colab 版本弹窗宿主可能未置 aria-hidden/open 标准属性，兜底扫描含足够 GPU 单选框的对话框容器
-      const alt = deepAll("md-dialog, mwc-dialog, colab-dialog, [role=dialog]").find((d) => {
-        if (d.closest?.("#cgg-root") || !isRenderedInDom(d, 180, 120)) return false;
-        const txt = textOf(d);
-        return RUNTIME_DLG_RE.test(txt) && deepAll(RADIO_SEL, d).length >= 2;
-      });
-      if (alt) return alt;
     }
     return null;
   }
 
   function findRadioForOption(opt, dlg, type) {
+    // 0) 优先匹配 Colab 标准 <mwc-radio name="accelerator" value="GPU,L4"> 或 <mwc-formfield label="L4 GPU">
+    const allRadios = deepAll(RADIO_SEL, dlg);
+    const exactValRe = new RegExp(`(?:^|,)\\s*${type}\\s*$`, "i");
+    const byVal = allRadios.find((r) => exactValRe.test(String(r.value ?? r.getAttribute?.("value") ?? "")));
+    if (byVal) return byVal;
+
+    const modelRe = TYPE_OPT_RE[type] || new RegExp(`\\b${type}\\b`, "i");
+    const formFields = deepAll("mwc-formfield", dlg);
+    for (const ff of formFields) {
+      const lbl = String(ff.getAttribute?.("label") || ff.label || "").trim();
+      if (lbl && modelRe.test(lbl)) {
+        const innerR = deepAll(RADIO_SEL, ff)[0];
+        if (innerR) return innerR;
+      }
+    }
+
     // 1) opt 自身即为单选控件
     if (opt?.matches?.(RADIO_SEL)) return opt;
 
@@ -1362,7 +1436,7 @@ while True:
         const rootNode = p.getRootNode?.();
         const byRoot = rootNode?.getElementById?.(forId);
         if (byRoot && byRoot.matches?.(RADIO_SEL)) return byRoot;
-        const byDlg = deepAll(RADIO_SEL, dlg).find((r) => r.id === forId);
+        const byDlg = allRadios.find((r) => r.id === forId);
         if (byDlg) return byDlg;
       }
     }
@@ -1380,9 +1454,7 @@ while True:
       if (radios.length > 1) break;
     }
 
-    // 5) 在弹窗全部 radio 中按 aria-label / value / 邻近文本精准反查
-    const allRadios = deepAll(RADIO_SEL, dlg);
-    const modelRe = TYPE_OPT_RE[type] || new RegExp(`\\b${type}\\b`, "i");
+    // 5) 在弹窗全部 radio 中按 aria-label / value / id 反查
     for (const r of allRadios) {
       const attrs = [r.getAttribute?.("aria-label"), r.getAttribute?.("value"), r.value, r.id].filter(Boolean).join(" ");
       if (attrs && (modelRe.test(attrs) || new RegExp(`\\b${type}\\b`, "i").test(attrs))) return r;
@@ -1456,8 +1528,9 @@ while True:
       return { status: "error", msg: "未能打开「更改运行时类型」弹窗，请刷新页面重试" };
     }
 
-    const opt = await waitFind(TYPE_OPT_RE[type], 3500, dlg, true);
-    const radio = findRadioForOption(opt, dlg, type);
+    const radioPre = findRadioForOption(null, dlg, type);
+    const opt = radioPre ? null : await waitFind(TYPE_OPT_RE[type], 2500, dlg, true);
+    const radio = radioPre || findRadioForOption(opt, dlg, type);
     if (!opt && !radio) {
       dismissSafe(dlg);
       await sleep(300);
@@ -3720,7 +3793,7 @@ while True:
     try {
       const res = await sendWebhookAlert(
         "test",
-        "🔔 GPU 抢卡助手 v3.2.1 推送测试",
+        "🔔 GPU 抢卡助手 v3.2.2 推送测试",
         "恭喜！你的手机 Webhook 推送已连通，抢到 GPU、遇到验证码或停卡预警时将第一时间通知你。",
         { manualTest: true }
       );
